@@ -1,0 +1,1569 @@
+Módulo 1. Diagnóstico y cuadratura
+a) Encuentra los SKU que aparecen en más de un producto y muestra, para cada uno, cuántos productos lo repiten. Luego haz una segunda consulta que muestre el detalle completo (ProductoId, SKU, Nombre) de los productos involucrados.
+
+USE MiniERP;
+GO
+
+SELECT SKU, COUNT(*) AS Repeticiones
+FROM Productos
+GROUP BY SKU
+HAVING COUNT(*) > 1;
+
+SELECT p.ProductoId, p.SKU, p.Nombre
+FROM Productos p
+INNER JOIN (SELECT SKU, COUNT(*) AS Repeticiones
+    FROM Productos
+    GROUP BY SKU
+    HAVING COUNT(*) > 1) r ON r.SKU = p.SKU;
+
+b) Lista los movimientos de inventario cuyo ProductoId no existe en Productos. Resuélvelo de dos formas: con LEFT JOIN ... IS NULL y con NOT EXISTS.
+
+SELECT m.*
+FROM MovimientosInventario m
+LEFT JOIN Productos p ON p.ProductoId = m.ProductoId
+WHERE p.ProductoId IS NULL;
+
+SELECT m.*
+FROM MovimientosInventario m  -- Contrasta los id de productos de movimientos que no están en la tabla de abajo
+WHERE NOT EXISTS (-- Tabla para los productos id de movimientos que si están en productos
+    SELECT m.ProductoId
+    FROM Productos p
+    WHERE m.ProductoId = p.ProductoId
+);
+
+c) Lista los productos que no tienen ninguna fila en StockBodega. Muestra SKU, nombre y si está activo, y agrega una columna con CASE que diga 'INACTIVO' o 'REVISAR' según corresponda.
+
+SELECT p.SKU, p.Nombre, p.Activo, (CASE WHEN p.Activo = 0 THEN 'Inactivo' ELSE 'Revisar' END) AS Caso
+FROM Productos p
+LEFT JOIN StockBodega s ON p.ProductoId = s.ProductoId
+WHERE s.ProductoId IS NULL;
+
+d) Para cada fila de StockBodega, calcula StockDisponible = StockActual - StockReservado y clasifícalo con CASE:
+
+'SIN STOCK' si el disponible es 0 o menos
+'BAJO' si es de 1 a 49
+'NORMAL' si es 50 o más
+
+Muestra bodega (con su nombre), SKU, actual, reservado, disponible y clasificación.
+
+Trampa: primero hazlo sin manejar NULL y mira qué pasa con la fila de la Bodega 1 / Producto 2. Luego corrígelo con COALESCE (o ISNULL) y piensa: ¿es correcto tratar un NULL como 0 en este caso? ¿Siempre lo sería?
+
+SELECT *, (CASE WHEN d.StockDisponible < 1 THEN 'SIN STOCK' WHEN d.StockDisponible < 50 THEN 'BAJO' ELSE 'NORMAL' END) AS clasificacion
+FROM (
+    SELECT b.Nombre, p.SKU, s.StockActual, s.StockReservado, s.StockActual - ISNULL(s.StockReservado, 0) AS StockDisponible
+    FROM StockBodega s
+    INNER JOIN Productos p ON p.ProductoId = s.ProductoId
+    INNER JOIN Bodegas b ON b.BodegaId = s.BodegaId
+) d;
+
+e) Para cada fila de StockBodega, calcula el stock según movimientos (ENTRADA suma, SALIDA resta) y compáralo con StockActual. Muestra bodega, producto, stock registrado, stock calculado, diferencia (registrado - calculado) y un estado 'CUADRA' o 'DESCUADRE'.
+
+SELECT b.Nombre AS Bodega, p.SKU,
+       s.StockActual                                     AS StockRegistrado,
+       COALESCE(r.StockCalculado, 0)                     AS StockCalculado,
+       s.StockActual - COALESCE(r.StockCalculado, 0)     AS Diferencia,
+       CASE WHEN s.StockActual = COALESCE(r.StockCalculado, 0)
+            THEN 'CUADRA' ELSE 'DESCUADRE' END           AS Estado
+FROM StockBodega s
+LEFT JOIN (
+    SELECT BodegaId, ProductoId,
+           SUM(CASE TipoMovimiento WHEN 'ENTRADA' THEN  Cantidad
+                                   WHEN 'SALIDA'  THEN -Cantidad
+                                   ELSE 0 END) AS StockCalculado
+    FROM MovimientosInventario
+    GROUP BY BodegaId, ProductoId
+) r ON r.BodegaId = s.BodegaId AND r.ProductoId = s.ProductoId
+LEFT JOIN Bodegas   b ON b.BodegaId   = s.BodegaId
+LEFT JOIN Productos p ON p.ProductoId = s.ProductoId;
+
+f) El ejercicio 5 solo mira lo que existe en StockBodega. Pero un descuadre también puede ser un movimiento sin fila de stock. Reescribe la consulta para que revise todas las combinaciones bodega-producto que existan en cualquiera de las dos tablas, con un estado más fino:
+
+'OK'
+'DESCUADRE'
+'SOLO EN STOCK' (hay saldo pero ningún movimiento)
+'SOLO EN MOVIMIENTOS' (hay movimientos pero ninguna fila de stock)
+
+WITH Mov AS (
+    SELECT BodegaId, ProductoId,
+           SUM(CASE TipoMovimiento WHEN 'ENTRADA' THEN  Cantidad
+                                   WHEN 'SALIDA'  THEN -Cantidad
+                                   ELSE 0 END) AS StockCalculado
+    FROM MovimientosInventario
+    GROUP BY BodegaId, ProductoId
+)
+SELECT COALESCE(s.BodegaId,   m.BodegaId)   AS BodegaId,
+       COALESCE(s.ProductoId, m.ProductoId) AS ProductoId,
+       s.StockActual                        AS StockRegistrado,
+       m.StockCalculado,
+       COALESCE(s.StockActual, 0) - COALESCE(m.StockCalculado, 0) AS Diferencia,
+       CASE
+           WHEN m.BodegaId IS NULL                 THEN 'SOLO EN STOCK'
+           WHEN s.BodegaId IS NULL                 THEN 'SOLO EN MOVIMIENTOS'
+           WHEN s.StockActual = m.StockCalculado   THEN 'OK'
+           ELSE 'DESCUADRE'
+       END AS Estado
+FROM StockBodega s
+FULL OUTER JOIN Mov m
+       ON m.BodegaId = s.BodegaId AND m.ProductoId = s.ProductoId
+ORDER BY BodegaId, ProductoId;
+
+g) Dos diagnósticos del mismo tipo que te pedirían en el trabajo:
+
+g.1) Encuentra los movimientos duplicados (mismos valores de bodega, producto, tipo, cantidad, fecha y referencia). Muestra cuántas veces se repite cada uno y cuántas unidades se están contando de más.
+
+SELECT BodegaId, ProductoId, TipoMovimiento, Cantidad, Fecha, Referencia,
+       COUNT(*)                 AS Veces,
+       (COUNT(*) - 1) * Cantidad AS UnidadesDeMas
+FROM MovimientosInventario
+GROUP BY BodegaId, ProductoId, TipoMovimiento, Cantidad, Fecha, Referencia
+HAVING COUNT(*) > 1;
+
+g.2) Encuentra las órdenes de compra en estado RECIBIDA que no tienen ningún movimiento de ENTRADA asociado (el vínculo es OrdenesCompra.NumeroOC = MovimientosInventario.Referencia). Ojo con el contexto de negocio: las OC anteriores al 01-nov-2026 son históricas y sus movimientos no están en la tabla, así que no son un error. ¿Cómo las excluyes?
+
+SELECT oc.OrdenCompraId, oc.NumeroOC, oc.Fecha, oc.Estado
+FROM OrdenesCompra oc
+WHERE oc.Estado = 'RECIBIDA'
+  AND oc.Fecha >= '2026-11-01'              -- excluye las históricas previas al corte
+  AND NOT EXISTS (
+      SELECT 1
+      FROM MovimientosInventario m
+      WHERE m.Referencia     = oc.NumeroOC
+        AND m.TipoMovimiento = 'ENTRADA'
+  );
+
+Módulo 2. Consultas analíticas
+
+a) Muestra los productos activos cuyo costo unitario es mayor al promedio de costo de los productos activos. Define "productos activos" una sola vez en una CTE y úsala dos veces: para la lista y para calcular el promedio.
+
+WITH ProductosActivos AS (
+    SELECT ProductoId, SKU, Nombre, CostoUnitario
+    FROM Productos
+    WHERE Activo = 1
+)
+SELECT ProductoId, SKU, Nombre, CostoUnitario
+FROM ProductosActivos
+WHERE CostoUnitario > (SELECT AVG(CostoUnitario) FROM ProductosActivos);
+
+b) Para cada combinación bodega-producto, muestra su movimiento más reciente (MovimientoId, bodega, producto, tipo, cantidad, fecha, referencia).
+
+WITH Numerados AS (
+    SELECT MovimientoId, BodegaId, ProductoId, TipoMovimiento, Cantidad, Fecha, Referencia,
+           ROW_NUMBER() OVER (PARTITION BY BodegaId, ProductoId
+                              ORDER BY Fecha DESC, MovimientoId DESC) AS rn
+    FROM MovimientosInventario
+)
+SELECT MovimientoId, BodegaId, ProductoId, TipoMovimiento, Cantidad, Fecha, Referencia
+FROM Numerados
+WHERE rn = 1;
+
+c) Calcula el valor de inventario por producto (StockActual × CostoUnitario, sumado en todas las bodegas). Muestra SKU, nombre, valor, porcentaje del total (2 decimales) y ranking (1 = el de mayor valor). Considera solo productos que tengan filas en StockBodega.
+
+WITH ValorPorProducto AS (
+    SELECT p.ProductoId, p.SKU, p.Nombre,
+           SUM(s.StockActual * p.CostoUnitario) AS ValorInventario
+    FROM StockBodega s
+    INNER JOIN Productos p ON p.ProductoId = s.ProductoId
+    GROUP BY p.ProductoId, p.SKU, p.Nombre
+)
+SELECT SKU, Nombre, ValorInventario,
+       CAST(100.0 * ValorInventario / SUM(ValorInventario) OVER () AS DECIMAL(5,2)) AS PorcentajeDelTotal,
+       RANK() OVER (ORDER BY ValorInventario DESC) AS Ranking
+FROM ValorPorProducto
+ORDER BY Ranking;
+
+d) Arma el kardex de todos los movimientos: bodega, producto, MovimientoId, fecha, referencia, tipo, cantidad, cantidad con signo (+ entrada, − salida) y saldo acumulado por bodega y producto, ordenado cronológicamente.
+
+WITH Mov AS (
+    SELECT MovimientoId, BodegaId, ProductoId, Fecha, Referencia, TipoMovimiento, Cantidad,
+           CASE TipoMovimiento WHEN 'ENTRADA' THEN  Cantidad
+                               WHEN 'SALIDA'  THEN -Cantidad
+                               ELSE 0 END AS CantidadConSigno
+    FROM MovimientosInventario
+)
+SELECT *,
+       SUM(CantidadConSigno) OVER (
+           PARTITION BY BodegaId, ProductoId
+           ORDER BY Fecha, MovimientoId
+           ROWS UNBOUNDED PRECEDING
+       ) AS SaldoAcumulado
+FROM Mov
+ORDER BY BodegaId, ProductoId, Fecha, MovimientoId;
+
+e) Con OrdenesCompraDetalle y OrdenesCompra, muestra el historial de compras por producto (solo líneas con CantidadRecibida > 0, porque lo pendiente aún no es una compra real): producto, NumeroOC, fecha, costo, costo de la compra anterior, variación en pesos y variación porcentual. La primera compra de cada producto debe mostrar NULL como anterior.
+
+WITH Compras AS (
+    SELECT d.ProductoId, oc.NumeroOC, oc.Fecha, d.CostoUnitario
+    FROM OrdenesCompraDetalle d
+    INNER JOIN OrdenesCompra oc ON oc.OrdenCompraId = d.OrdenCompraId
+    WHERE d.CantidadRecibida > 0
+),
+ConAnterior AS (
+    SELECT ProductoId, NumeroOC, Fecha, CostoUnitario,
+           LAG(CostoUnitario) OVER (PARTITION BY ProductoId ORDER BY Fecha, NumeroOC) AS CostoAnterior
+    FROM Compras
+)
+SELECT ProductoId, NumeroOC, Fecha, CostoUnitario, CostoAnterior,
+       CostoUnitario - CostoAnterior AS VariacionPesos,
+       CAST(100.0 * (CostoUnitario - CostoAnterior) / NULLIF(CostoAnterior, 0)
+            AS DECIMAL(6,2)) AS VariacionPct
+FROM ConAnterior
+ORDER BY ProductoId, Fecha;
+
+f) Para cada producto (incluidos los que nunca se compraron) muestra SKU, nombre, costo en Productos, costo de la compra más reciente (la OC más reciente con CantidadRecibida > 0), la diferencia y un estado: 'OK', 'DESFASE' (si difieren) o 'SIN COMPRAS'. Es una consulta real de ERP: detecta maestros de costos desactualizados.
+
+WITH Compras AS (
+    SELECT d.ProductoId, d.CostoUnitario AS CostoCompra,
+           ROW_NUMBER() OVER (PARTITION BY d.ProductoId
+                              ORDER BY oc.Fecha DESC, oc.OrdenCompraId DESC) AS rn
+    FROM OrdenesCompraDetalle d
+    INNER JOIN OrdenesCompra oc ON oc.OrdenCompraId = d.OrdenCompraId
+    WHERE d.CantidadRecibida > 0
+)
+SELECT p.ProductoId, p.SKU, p.Nombre,
+       p.CostoUnitario                  AS CostoMaestro,
+       c.CostoCompra                    AS UltimoCostoCompra,
+       p.CostoUnitario - c.CostoCompra  AS Diferencia,
+       CASE WHEN c.ProductoId IS NULL                THEN 'SIN COMPRAS'
+            WHEN p.CostoUnitario = c.CostoCompra     THEN 'OK'
+            ELSE 'DESFASE' END          AS Estado
+FROM Productos p
+LEFT JOIN Compras c ON c.ProductoId = p.ProductoId AND c.rn = 1
+ORDER BY p.ProductoId;
+
+g) Enunciado:
+g.1) Con ROW_NUMBER, marca los movimientos que son copias repetidas (mismos bodega, producto, tipo, cantidad, fecha y referencia) y muestra solo las copias sobrantes, dejando fuera el original.
+
+WITH Numerados AS (
+    SELECT MovimientoId, BodegaId, ProductoId, TipoMovimiento, Cantidad, Fecha, Referencia,
+           ROW_NUMBER() OVER (
+               PARTITION BY BodegaId, ProductoId, TipoMovimiento, Cantidad, Fecha, Referencia
+               ORDER BY MovimientoId
+           ) AS rn
+    FROM MovimientosInventario
+)
+SELECT *
+FROM Numerados
+WHERE rn > 1;
+
+g.2) Escribe el DELETE que las elimina, dentro de BEGIN TRAN. Muestra @@ROWCOUNT y el total de filas restantes, y termina con ROLLBACK para conservar los datos de los siguientes módulos.
+
+BEGIN TRAN;
+
+WITH Numerados AS (
+    SELECT ROW_NUMBER() OVER (
+               PARTITION BY BodegaId, ProductoId, TipoMovimiento, Cantidad, Fecha, Referencia
+               ORDER BY MovimientoId
+           ) AS rn
+    FROM MovimientosInventario
+)
+DELETE FROM Numerados
+WHERE rn > 1;
+
+SELECT @@ROWCOUNT AS FilasEliminadas;                          -- 1
+
+SELECT COUNT(*) AS FilasRestantes FROM MovimientosInventario;  -- 19
+
+ROLLBACK;   -- deshace todo: vuelven a ser 20
+
+Módulo 3. Vistas y funciones
+
+a) Enunciado: crea la vista dbo.vw_StockDisponible con: BodegaId, Bodega (nombre), ProductoId, SKU, Producto (nombre), StockActual, StockReservado (con NULL convertido a 0), StockDisponible y ValorInventario (StockActual × CostoUnitario). Luego, consultando la vista:
+
+a.1) lista las filas con disponible menor a 50
+a.2) calcula el valor de inventario total por bodega
+
+CREATE OR ALTER VIEW dbo.vw_StockDisponible
+AS
+SELECT b.BodegaId,
+       b.Nombre                                       AS Bodega,
+       p.ProductoId,
+       p.SKU,
+       p.Nombre                                       AS Producto,
+       s.StockActual,
+       COALESCE(s.StockReservado, 0)                  AS StockReservado,
+       s.StockActual - COALESCE(s.StockReservado, 0)  AS StockDisponible,
+       s.StockActual * p.CostoUnitario                AS ValorInventario
+FROM dbo.StockBodega s
+INNER JOIN dbo.Productos p ON p.ProductoId = s.ProductoId
+INNER JOIN dbo.Bodegas   b ON b.BodegaId   = s.BodegaId;
+GO
+
+-- a.1) disponible menor a 50
+SELECT * FROM dbo.vw_StockDisponible WHERE StockDisponible < 50;
+
+-- a.2) valor por bodega
+SELECT Bodega, SUM(ValorInventario) AS ValorTotal
+FROM dbo.vw_StockDisponible
+GROUP BY Bodega;
+
+b) Enunciado
+b.1) Convierte tu consulta de cuadratura con FULL OUTER JOIN (Módulo 1, ejercicio 6) en la vista dbo.vw_CuadraturaStock.
+b.2) Consulta la vista para ver solo lo que no está OK, y también para contar cuántas filas hay por estado.
+b.3) Prueba agregar un ORDER BY dentro de la vista y lee el error.
+b.4) Usa sp_helptext para ver el código de la vista que acabas de crear.
+
+CREATE OR ALTER VIEW dbo.vw_CuadraturaStock
+AS
+WITH Mov AS (
+    SELECT BodegaId, ProductoId,
+           SUM(CASE TipoMovimiento WHEN 'ENTRADA' THEN  Cantidad
+                                   WHEN 'SALIDA'  THEN -Cantidad
+                                   ELSE 0 END) AS StockCalculado
+    FROM dbo.MovimientosInventario
+    GROUP BY BodegaId, ProductoId
+)
+SELECT COALESCE(s.BodegaId,   m.BodegaId)   AS BodegaId,
+       COALESCE(s.ProductoId, m.ProductoId) AS ProductoId,
+       s.StockActual                        AS StockRegistrado,
+       m.StockCalculado,
+       COALESCE(s.StockActual, 0) - COALESCE(m.StockCalculado, 0) AS Diferencia,
+       CASE
+           WHEN m.BodegaId IS NULL                THEN 'SOLO EN STOCK'
+           WHEN s.BodegaId IS NULL                THEN 'SOLO EN MOVIMIENTOS'
+           WHEN s.StockActual = m.StockCalculado  THEN 'OK'
+           ELSE 'DESCUADRE'
+       END AS Estado
+FROM dbo.StockBodega s
+FULL OUTER JOIN Mov m
+       ON m.BodegaId = s.BodegaId AND m.ProductoId = s.ProductoId;
+GO
+
+-- b.2) solo problemas
+SELECT * FROM dbo.vw_CuadraturaStock
+WHERE Estado <> 'OK'
+ORDER BY BodegaId, ProductoId;
+
+-- b.3) conteo por estado
+SELECT Estado, COUNT(*) AS Filas
+FROM dbo.vw_CuadraturaStock
+GROUP BY Estado;
+
+-- b.4) ver el código
+EXEC sp_helptext 'dbo.vw_CuadraturaStock';
+
+c) Enunciado:
+c.1) Crea dbo.fn_NombreProducto(@ProductoId INT), que devuelve el nombre del producto, o 'DESCONOCIDO' si no existe.
+c.2) Sobre MovimientosHistoricos (500.000 filas), cuenta las filas cuyo producto se llama 'Taladro%' de tres formas: (A) con la función en el WHERE, (B) con JOIN a Productos, (C) como A pero con el hint que desactiva el inlining. Mide con SET STATISTICS TIME ON.
+c.3) Explica con tus palabras por qué A/C son más lentas que B.
+
+Módulo 4. Stored Procedures
+
+-- c.1) La función escalar
+CREATE OR ALTER FUNCTION dbo.fn_NombreProducto (@ProductoId INT)
+RETURNS VARCHAR(100)
+AS
+BEGIN
+    DECLARE @Nombre VARCHAR(100);
+
+    SELECT @Nombre = Nombre
+    FROM dbo.Productos
+    WHERE ProductoId = @ProductoId;
+
+    RETURN ISNULL(@Nombre, 'DESCONOCIDO');
+END;
+GO
+
+-- c.2) Las tres versiones
+SET STATISTICS TIME ON;
+
+-- A) función en el WHERE
+SELECT COUNT(*) AS Total
+FROM dbo.MovimientosHistoricos
+WHERE dbo.fn_NombreProducto(ProductoId) LIKE 'Taladro%';
+
+-- B) JOIN
+SELECT COUNT(*) AS Total
+FROM dbo.MovimientosHistoricos h
+INNER JOIN dbo.Productos p ON p.ProductoId = h.ProductoId
+WHERE p.Nombre LIKE 'Taladro%';
+
+-- C) como A, sin inlining (SQL Server 2019+)
+SELECT COUNT(*) AS Total
+FROM dbo.MovimientosHistoricos
+WHERE dbo.fn_NombreProducto(ProductoId) LIKE 'Taladro%'
+OPTION (USE HINT('DISABLE_TSQL_SCALAR_UDF_INLINING'));
+
+SET STATISTICS TIME OFF;
+
+(c.3) Por qué la función escalar es lenta:
+
+Se ejecuta una vez por fila. Aquí son 500.000 llamadas, y cada una lanza su propia consulta contra Productos. La comunidad lo llama RBAR ("row by agonizing row"). Un JOIN en cambio resuelve todo en una sola operación sobre conjuntos.
+Es una caja negra para el optimizador. El plan de ejecución muestra un Compute Scalar aparentemente barato, y el costo real queda escondido. Además SET STATISTICS IO no cuenta las lecturas que ocurren dentro de la función, así que la consulta parece inocente.
+Históricamente impide el paralelismo: toda la consulta pasa a ejecutarse en un solo hilo.
+Si la usas en el WHERE, además hace la condición no SARGable: SQL Server no puede usar un índice sobre ProductoId, porque primero debe ejecutar la función en cada fila para saber si cumple.
+
+Sobre el inlining de SQL Server 2019+: si A salió casi tan rápida como B, eso es lo que viste. El motor reescribió la función como una subconsulta. Pero tiene restricciones (por ejemplo, funciones con ciertas construcciones no son elegibles), depende del nivel de compatibilidad y no está en versiones antiguas. En un ERP real vas a encontrar bases en versiones y niveles variados, así que la regla es no depender de él: si necesitas lógica reutilizable que lee tablas, usa JOIN, vista o función en línea (ejercicio 4).
+
+En la entrevista: "¿Cuándo usas una función escalar?" Respuesta buena: "para cálculos puros sobre el valor recibido (formatear un texto, normalizar un RUT), que no lean tablas. Si necesita leer datos, la reescribo como JOIN o como función en línea".
+
+d) Enunciado:
+d.1) Crea dbo.fn_KardexProducto(@ProductoId INT), que devuelva el kardex del producto: BodegaId, MovimientoId, Fecha, Referencia, TipoMovimiento, Cantidad, CantidadConSigno y SaldoAcumulado (por bodega, con ROWS UNBOUNDED PRECEDING, como en el Módulo 2).
+d.2) Llámala para el producto 7.
+d.3) Llámala con CROSS APPLY para los productos 1 y 7 de una sola vez, mostrando también SKU y nombre.
+
+-- d.1) La función en línea
+CREATE OR ALTER FUNCTION dbo.fn_KardexProducto (@ProductoId INT)
+RETURNS TABLE
+AS
+RETURN
+(
+    SELECT x.BodegaId, x.MovimientoId, x.Fecha, x.Referencia,
+           x.TipoMovimiento, x.Cantidad, x.CantidadConSigno,
+           SUM(x.CantidadConSigno) OVER (
+               PARTITION BY x.BodegaId
+               ORDER BY x.Fecha, x.MovimientoId
+               ROWS UNBOUNDED PRECEDING
+           ) AS SaldoAcumulado
+    FROM (
+        SELECT m.BodegaId, m.MovimientoId, m.Fecha, m.Referencia,
+               m.TipoMovimiento, m.Cantidad,
+               CASE m.TipoMovimiento WHEN 'ENTRADA' THEN  m.Cantidad
+                                     WHEN 'SALIDA'  THEN -m.Cantidad
+                                     ELSE 0 END AS CantidadConSigno
+        FROM dbo.MovimientosInventario m
+        WHERE m.ProductoId = @ProductoId
+    ) x
+);
+GO
+
+-- d.2) un producto
+SELECT *
+FROM dbo.fn_KardexProducto(7)
+ORDER BY BodegaId, Fecha, MovimientoId;
+
+-- d.3) varios productos
+SELECT p.SKU, p.Nombre, k.*
+FROM dbo.Productos p
+CROSS APPLY dbo.fn_KardexProducto(p.ProductoId) k
+WHERE p.ProductoId IN (1, 7)
+ORDER BY p.ProductoId, k.BodegaId, k.Fecha, k.MovimientoId;
+
+e) Enunciado: te heredan esta función (créala primero):
+CREATE OR ALTER FUNCTION dbo.fn_RotacionLegacy (@ProductoId INT)
+RETURNS @Resultado TABLE (
+    ProductoId INT,
+    Salidas    INT,
+    StockTotal INT,
+    Rotacion   DECIMAL(10,2)
+)
+AS
+BEGIN
+    DECLARE @Salidas INT, @Stock INT;
+
+    SELECT @Salidas = SUM(Cantidad)
+    FROM dbo.MovimientosInventario
+    WHERE ProductoId = @ProductoId
+      AND TipoMovimiento = 'SALIDA';
+
+    SELECT @Stock = SUM(StockActual)
+    FROM dbo.StockBodega
+    WHERE ProductoId = @ProductoId;
+
+    INSERT INTO @Resultado (ProductoId, Salidas, StockTotal, Rotacion)
+    SELECT @ProductoId,
+           ISNULL(@Salidas, 0),
+           ISNULL(@Stock, 0),
+           CASE WHEN ISNULL(@Stock, 0) = 0 THEN NULL
+                ELSE CAST(ISNULL(@Salidas, 0) AS DECIMAL(10,2)) / @Stock END;
+
+    RETURN;
+END;
+GO
+
+e.1) Explica en voz alta qué hace, qué decisiones de negocio esconde y qué riesgos ves.
+Dado un producto, suma sus salidas históricas (todas las bodegas), suma su stock actual (todas las bodegas) y devuelve salidas / stock como "rotación". Si el stock es 0, devuelve NULL para evitar dividir por cero.
+
+Lo que debes poder decir en voz alta:
+
+Es una multi-statement TVF: caja negra para el optimizador. Llamarla para muchos productos con CROSS APPLY ejecuta todo el cuerpo una vez por producto, y las estimaciones de filas del plan son fijas, no reales.
+La definición de "rotación" es una simplificación. La rotación de verdad es costo de ventas del período / inventario promedio del período. Aquí no hay filtro de fechas (usa todo el historial de movimientos) y usa el stock de hoy, no el promedio. Es la primera pregunta que haría al negocio.
+NULL cuando el stock es 0 oculta un caso importante: el producto 8 vendió 110 unidades y tiene stock 0, que es una rotación altísima (quiebre de stock), no un dato "desconocido".
+Depende de datos que ya sabemos que están sucios: cuenta el movimiento duplicado NV-109, así que infla las salidas del producto 7.
+Suma todo StockBodega sin saber si hay filas huérfanas o inactivas.
+
+e.2) Crea dbo.vw_RotacionInventario, que entregue lo mismo (ProductoId, SKU, Nombre, Salidas, StockTotal, Rotacion) para todos los productos en una sola consulta, sin funciones.
+
+CREATE OR ALTER VIEW dbo.vw_RotacionInventario
+AS
+WITH Salidas AS (
+    SELECT ProductoId, SUM(Cantidad) AS TotalSalidas
+    FROM dbo.MovimientosInventario
+    WHERE TipoMovimiento = 'SALIDA'
+    GROUP BY ProductoId
+),
+Stock AS (
+    SELECT ProductoId, SUM(StockActual) AS StockTotal
+    FROM dbo.StockBodega
+    GROUP BY ProductoId
+)
+SELECT p.ProductoId, p.SKU, p.Nombre,
+       COALESCE(sa.TotalSalidas, 0) AS Salidas,
+       COALESCE(st.StockTotal, 0)   AS StockTotal,
+       CAST(1.0 * COALESCE(sa.TotalSalidas, 0) / NULLIF(st.StockTotal, 0)
+            AS DECIMAL(10,2))       AS Rotacion
+FROM dbo.Productos p
+LEFT JOIN Salidas sa ON sa.ProductoId = p.ProductoId
+LEFT JOIN Stock   st ON st.ProductoId = p.ProductoId;
+GO
+
+e.3) Compara los resultados de la vista contra la función para los productos 1 y 7.
+
+SELECT * FROM dbo.vw_RotacionInventario WHERE ProductoId IN (1, 7);
+SELECT * FROM dbo.fn_RotacionLegacy(1);
+SELECT * FROM dbo.fn_RotacionLegacy(7);
+
+e.4) Pregunta de criterio: ¿cuál sería la rotación del producto 7 si no existiera el movimiento duplicado NV-109?
+
+Las salidas del producto 7 serían 480 − 80 = 400, y la rotación 400 / 520 = 0,77 en vez de 0,92. Un dato duplicado cambió un indicador de gestión en 20%. Esto es exactamente lo que busca la oferta: "hay que poder rastrear por qué un indicador se mueve de cierta forma". La causa raíz del indicador raro no estaba en la fórmula, estaba en los datos.
+
+Módulo 5. Transacciones y errores
+
+a. Crea dbo.usp_ConsultarStock con los parámetros opcionales @ProductoId y @BodegaId. Debe devolver, desde vw_StockDisponible, bodega, producto, SKU, stock actual, reservado y disponible. Si no pasas parámetros devuelve todo, y si pasas alguno filtra.
+
+CREATE OR ALTER PROCEDURE dbo.usp_ConsultarStock
+    @ProductoId INT = NULL,
+    @BodegaId   INT = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    SELECT BodegaId, Bodega, ProductoId, SKU, Producto,
+           StockActual, StockReservado, StockDisponible
+    FROM dbo.vw_StockDisponible
+    WHERE (@ProductoId IS NULL OR ProductoId = @ProductoId)
+      AND (@BodegaId   IS NULL OR BodegaId   = @BodegaId)
+    ORDER BY BodegaId, ProductoId;
+END;
+GO
+
+EXEC dbo.usp_ConsultarStock;
+EXEC dbo.usp_ConsultarStock @BodegaId = 1;
+EXEC dbo.usp_ConsultarStock @ProductoId = 7;
+EXEC dbo.usp_ConsultarStock @ProductoId = 1, @BodegaId = 2;
+
+b. Crea dbo.usp_ObtenerStockDisponible(@BodegaId, @ProductoId, @Disponible OUTPUT). Debe devolver en @Disponible el stock disponible (actual − reservado, con NULL tratado como 0) y retornar 0 si la combinación existe o 1 si no existe (en ese caso @Disponible queda NULL). Pruébalo desde un bloque que lea ambos valores.
+
+CREATE OR ALTER PROCEDURE dbo.usp_ObtenerStockDisponible
+    @BodegaId   INT,
+    @ProductoId INT,
+    @Disponible INT OUTPUT
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    SET @Disponible = NULL;   -- sin esto, "no hay filas" dejaría el valor anterior
+
+    SELECT @Disponible = StockActual - COALESCE(StockReservado, 0)
+    FROM dbo.StockBodega
+    WHERE BodegaId = @BodegaId AND ProductoId = @ProductoId;
+
+    IF @Disponible IS NULL
+        RETURN 1;    -- la combinación no existe
+
+    RETURN 0;
+END;
+GO
+
+-- Pruebas
+DECLARE @d INT, @rc INT;
+
+EXEC @rc = dbo.usp_ObtenerStockDisponible @BodegaId = 1, @ProductoId = 1, @Disponible = @d OUTPUT;
+SELECT @rc AS CodigoRetorno, @d AS Disponible;   -- 0, 75
+
+EXEC @rc = dbo.usp_ObtenerStockDisponible @BodegaId = 1, @ProductoId = 8, @Disponible = @d OUTPUT;
+SELECT @rc AS CodigoRetorno, @d AS Disponible;   -- 0, 0
+
+EXEC @rc = dbo.usp_ObtenerStockDisponible @BodegaId = 3, @ProductoId = 1, @Disponible = @d OUTPUT;
+SELECT @rc AS CodigoRetorno, @d AS Disponible;   -- 1, NULL
+
+c. Crea dbo.usp_DiagnosticoProducto @ProductoId para investigar "este stock no cuadra". Debe devolver, en este orden:
+- la ficha del producto,
+- su cuadratura por bodega (desde vw_CuadraturaStock),
+- un resumen de esa cuadratura: filas, filas con problema, total registrado, total calculado y diferencia neta,
+- sus 5 movimientos más recientes,
+- sus movimientos duplicados.
+Guarda la cuadratura en una #temp una sola vez y úsala para los resultados 2 y 3.
+
+CREATE OR ALTER PROCEDURE dbo.usp_DiagnosticoProducto
+    @ProductoId INT
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    -- 1) Ficha
+    SELECT ProductoId, SKU, Nombre, CostoUnitario, Activo
+    FROM dbo.Productos
+    WHERE ProductoId = @ProductoId;
+
+    -- Cuadratura: se calcula UNA vez y se reutiliza
+    DROP TABLE IF EXISTS #Cuadratura;
+
+    SELECT BodegaId, ProductoId, StockRegistrado, StockCalculado, Diferencia, Estado
+    INTO #Cuadratura
+    FROM dbo.vw_CuadraturaStock
+    WHERE ProductoId = @ProductoId;
+
+    -- 2) Detalle por bodega
+    SELECT * FROM #Cuadratura ORDER BY BodegaId;
+
+    -- 3) Resumen
+    SELECT COUNT(*)                                          AS Filas,
+           SUM(CASE WHEN Estado <> 'OK' THEN 1 ELSE 0 END)   AS FilasConProblema,
+           SUM(COALESCE(StockRegistrado, 0))                 AS TotalRegistrado,
+           SUM(COALESCE(StockCalculado, 0))                  AS TotalCalculado,
+           SUM(Diferencia)                                   AS DiferenciaNeta
+    FROM #Cuadratura;
+
+    -- 4) Últimos 5 movimientos
+    SELECT TOP (5) MovimientoId, BodegaId, TipoMovimiento, Cantidad, Fecha, Referencia
+    FROM dbo.MovimientosInventario
+    WHERE ProductoId = @ProductoId
+    ORDER BY Fecha DESC, MovimientoId DESC;
+
+    -- 5) Duplicados
+    SELECT BodegaId, TipoMovimiento, Cantidad, Fecha, Referencia, COUNT(*) AS Veces
+    FROM dbo.MovimientosInventario
+    WHERE ProductoId = @ProductoId
+    GROUP BY BodegaId, TipoMovimiento, Cantidad, Fecha, Referencia
+    HAVING COUNT(*) > 1;
+END;
+GO
+
+EXEC dbo.usp_DiagnosticoProducto @ProductoId = 1;
+EXEC dbo.usp_DiagnosticoProducto @ProductoId = 7;
+EXEC dbo.usp_DiagnosticoProducto @ProductoId = 8;
+
+d. Enunciado: crea dbo.usp_RegistrarSalida(@BodegaId, @ProductoId, @Cantidad, @Referencia, @MovimientoId OUTPUT). Antes de tocar datos, valida y lanza error con número y mensaje claro (empezando en 50001) en estos casos: cantidad nula o ≤ 0, referencia vacía, producto inexistente o inactivo, bodega inexistente, producto sin fila de stock en esa bodega, y stock disponible menor a lo solicitado (el mensaje debe indicar disponible y solicitado). Si todo está bien, dentro de una transacción: descuenta el StockActual, inserta el movimiento SALIDA y devuelve el nuevo id. El descuento debe ser un UPDATE que vuelva a comprobar el stock en su propio WHERE, y si no afectó filas debe lanzar error.
+
+BEGIN TRY
+    DECLARE @id INT;
+    EXEC dbo.usp_RegistrarSalida 1, 1, 0, 'NV-T', @id OUTPUT;
+END TRY
+BEGIN CATCH
+    SELECT ERROR_NUMBER() AS Nro, ERROR_MESSAGE() AS Mensaje;
+END CATCH;
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_RegistrarSalida
+    @BodegaId     INT,
+    @ProductoId   INT,
+    @Cantidad     INT,
+    @Referencia   VARCHAR(50),
+    @MovimientoId INT OUTPUT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @Disponible INT, @Msg NVARCHAR(200);
+
+    -- Validaciones: fallar rápido, antes de abrir la transacción
+    IF @Cantidad IS NULL OR @Cantidad <= 0
+        THROW 50001, 'La cantidad debe ser mayor a cero.', 1;
+
+    IF NULLIF(LTRIM(RTRIM(@Referencia)), '') IS NULL
+        THROW 50002, 'La referencia es obligatoria.', 1;
+
+    IF NOT EXISTS (SELECT 1 FROM dbo.Productos
+                   WHERE ProductoId = @ProductoId AND Activo = 1)
+        THROW 50003, 'El producto no existe o está inactivo.', 1;
+
+    IF NOT EXISTS (SELECT 1 FROM dbo.Bodegas WHERE BodegaId = @BodegaId)
+        THROW 50004, 'La bodega no existe.', 1;
+
+    SELECT @Disponible = StockActual - COALESCE(StockReservado, 0)
+    FROM dbo.StockBodega
+    WHERE BodegaId = @BodegaId AND ProductoId = @ProductoId;
+
+    IF @Disponible IS NULL
+        THROW 50005, 'El producto no tiene stock registrado en esa bodega.', 1;
+
+    IF @Disponible < @Cantidad
+    BEGIN
+        SET @Msg = CONCAT('Stock disponible insuficiente. Disponible: ', @Disponible,
+                          ', solicitado: ', @Cantidad, '.');
+        THROW 50006, @Msg, 1;
+    END;
+
+    -- Escritura: todo o nada
+    BEGIN TRY
+        BEGIN TRAN;
+
+        UPDATE dbo.StockBodega
+        SET StockActual = StockActual - @Cantidad
+        WHERE BodegaId = @BodegaId
+          AND ProductoId = @ProductoId
+          AND StockActual - COALESCE(StockReservado, 0) >= @Cantidad;  -- revalida
+
+        IF @@ROWCOUNT = 0
+            THROW 50007, 'No se pudo descontar: el stock cambió mientras se procesaba.', 1;
+
+        INSERT INTO dbo.MovimientosInventario
+               (BodegaId, ProductoId, TipoMovimiento, Cantidad, Fecha, Referencia)
+        VALUES (@BodegaId, @ProductoId, 'SALIDA', @Cantidad, GETDATE(), @Referencia);
+
+        SET @MovimientoId = SCOPE_IDENTITY();
+
+        COMMIT;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0 ROLLBACK;
+        THROW;   -- relanza el error original al llamador
+    END CATCH;
+END;
+GO
+
+-- Prueba exitosa (con rollback para no ensuciar los datos)
+DECLARE @id INT;
+BEGIN TRAN;
+    EXEC dbo.usp_RegistrarSalida @BodegaId = 1, @ProductoId = 3, @Cantidad = 5,
+                                 @Referencia = 'NV-T', @MovimientoId = @id OUTPUT;
+    SELECT @id AS NuevoMovimiento;
+    SELECT * FROM dbo.StockBodega WHERE BodegaId = 1 AND ProductoId = 3;   -- 195
+ROLLBACK;
+
+e. Enunciado:
+e.1) Crea el tipo dbo.tt_DetalleOC (ProductoId INT, Cantidad INT, CostoUnitario DECIMAL(12,2)).
+e.2) Crea dbo.usp_CrearOrdenCompra(@ProveedorId, @BodegaId, @Detalle, @OrdenCompraId OUTPUT, @NumeroOC OUTPUT).
+
+Valida (errores desde 50101): proveedor inexistente o inactivo, bodega inexistente, detalle vacío, cantidades o costos ≤ 0, productos repetidos en el detalle, y productos inexistentes o inactivos. Luego, en una transacción, calcula el nuevo id (MAX + 1, con el candado), arma el número como 'OC-' + id con 3 dígitos, inserta la cabecera con estado 'PENDIENTE' y fecha de hoy, e inserta las líneas numeradas con ROW_NUMBER(), con CantidadRecibida en 0.
+
+e.3) Prueba con el proveedor 1 y la bodega 3, pidiendo 20 unidades del producto 1 a 86.000 y 100 unidades del producto 3 a 8.600. Esta vez no hagas rollback: esa OC la usarás en el ejercicio 6.
+
+-- e.1) Tipo tabla
+IF TYPE_ID('dbo.tt_DetalleOC') IS NULL
+    CREATE TYPE dbo.tt_DetalleOC AS TABLE
+    (
+        ProductoId    INT           NOT NULL,
+        Cantidad      INT           NOT NULL,
+        CostoUnitario DECIMAL(12,2) NOT NULL
+    );
+GO
+
+-- e.2) El SP
+CREATE OR ALTER PROCEDURE dbo.usp_CrearOrdenCompra
+    @ProveedorId   INT,
+    @BodegaId      INT,
+    @Detalle       dbo.tt_DetalleOC READONLY,
+    @OrdenCompraId INT         OUTPUT,
+    @NumeroOC      VARCHAR(20) OUTPUT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    IF NOT EXISTS (SELECT 1 FROM dbo.Proveedores
+                   WHERE ProveedorId = @ProveedorId AND Activo = 1)
+        THROW 50101, 'El proveedor no existe o está inactivo.', 1;
+
+    IF NOT EXISTS (SELECT 1 FROM dbo.Bodegas WHERE BodegaId = @BodegaId)
+        THROW 50102, 'La bodega no existe.', 1;
+
+    IF NOT EXISTS (SELECT 1 FROM @Detalle)
+        THROW 50103, 'La orden debe tener al menos una línea.', 1;
+
+    IF EXISTS (SELECT 1 FROM @Detalle WHERE Cantidad <= 0 OR CostoUnitario <= 0)
+        THROW 50104, 'Todas las líneas deben tener cantidad y costo mayores a cero.', 1;
+
+    IF EXISTS (SELECT 1 FROM @Detalle GROUP BY ProductoId HAVING COUNT(*) > 1)
+        THROW 50105, 'Hay productos repetidos en el detalle.', 1;
+
+    IF EXISTS (SELECT 1
+               FROM @Detalle d
+               LEFT JOIN dbo.Productos p
+                      ON p.ProductoId = d.ProductoId AND p.Activo = 1
+               WHERE p.ProductoId IS NULL)
+        THROW 50106, 'El detalle contiene productos inexistentes o inactivos.', 1;
+
+    BEGIN TRY
+        BEGIN TRAN;
+
+        -- El candado impide que dos sesiones obtengan el mismo número
+        SELECT @OrdenCompraId = COALESCE(MAX(OrdenCompraId), 0) + 1
+        FROM dbo.OrdenesCompra WITH (UPDLOCK, HOLDLOCK);
+
+        SET @NumeroOC = 'OC-' + RIGHT('000' + CAST(@OrdenCompraId AS VARCHAR(10)), 3);
+
+        INSERT INTO dbo.OrdenesCompra
+               (OrdenCompraId, NumeroOC, ProveedorId, BodegaId, Fecha, Estado)
+        VALUES (@OrdenCompraId, @NumeroOC, @ProveedorId, @BodegaId,
+                CAST(GETDATE() AS DATE), 'PENDIENTE');
+
+        INSERT INTO dbo.OrdenesCompraDetalle
+               (OrdenCompraId, Linea, ProductoId, CantidadPedida, CantidadRecibida, CostoUnitario)
+        SELECT @OrdenCompraId,
+               ROW_NUMBER() OVER (ORDER BY ProductoId),
+               ProductoId, Cantidad, 0, CostoUnitario
+        FROM @Detalle;
+
+        COMMIT;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0 ROLLBACK;
+        THROW;
+    END CATCH;
+END;
+GO
+
+-- e.3) Prueba (sin rollback: la usarás en el ejercicio 6)
+DECLARE @det dbo.tt_DetalleOC, @id INT, @num VARCHAR(20);
+
+INSERT INTO @det (ProductoId, Cantidad, CostoUnitario)
+VALUES (1, 20, 86000), (3, 100, 8600);
+
+EXEC dbo.usp_CrearOrdenCompra @ProveedorId = 1, @BodegaId = 3, @Detalle = @det,
+                              @OrdenCompraId = @id OUTPUT, @NumeroOC = @num OUTPUT;
+
+SELECT @id AS OrdenCompraId, @num AS NumeroOC;
+SELECT * FROM dbo.OrdenesCompra        WHERE OrdenCompraId = @id;
+SELECT * FROM dbo.OrdenesCompraDetalle WHERE OrdenCompraId = @id;
+
+f. Enunciado:
+f.1) Crea el tipo dbo.tt_RecepcionOC (ProductoId INT, Cantidad INT).
+f.2) Crea dbo.usp_RecepcionarOC(@OrdenCompraId, @Recepcion dbo.tt_RecepcionOC READONLY), que registra una recepción (total o parcial).
+
+Valida (errores desde 50201): OC inexistente, OC que no esté PENDIENTE o PARCIAL, recepción vacía, cantidades ≤ 0, productos que no pertenecen a la OC, y cantidades mayores a lo pendiente (pedida − recibida). Copia la recepción a una #temp agrupando por producto.
+
+Luego, en una sola transacción:
+
+Inserta un movimiento ENTRADA por producto en la bodega de la OC, con el NumeroOC como referencia.
+Suma lo recibido en CantidadRecibida del detalle.
+Actualiza los saldos con MERGE: si no existe la fila en StockBodega la crea con reservado 0. Captura con OUTPUT la acción, el stock antes y el stock después.
+Deja la OC en 'RECIBIDA' si todas sus líneas están completas, o en 'PARCIAL' si no.
+
+Al final devuelve los cambios de stock y el estado de la OC.
+
+f.3) Prueba con la OC-012 del ejercicio anterior, en este orden:
+
+recibir 20 del producto 1 y 60 del producto 3,
+recibir 40 del producto 3,
+intentar recibir algo otra vez,
+revisar vw_CuadraturaStock y los movimientos con referencia OC-012.
+
+Chequeo:
+
+Paso 1: el MERGE hace INSERT en (3,1), con stock antes NULL y después 20, y UPDATE en (3,3), de 40 a 100. La OC queda PARCIAL.
+Paso 2: (3,3) pasa de 100 a 140 y la OC queda RECIBIDA.
+Paso 3: error 50202.
+Paso 4: hay 3 movimientos ENTRADA. En la vista, (3,1) está OK (20 vs 20). (3,3) sale DESCUADRE con diferencia 40, que es el stock sin respaldo que ya existía desde el principio. No lo causó tu SP, y sirve para comprobar que tu cuadratura detecta lo que debe.
+
+-- f.1) Tipo tabla
+IF TYPE_ID('dbo.tt_RecepcionOC') IS NULL
+    CREATE TYPE dbo.tt_RecepcionOC AS TABLE
+    (
+        ProductoId INT NOT NULL,
+        Cantidad   INT NOT NULL
+    );
+GO
+
+-- f.2) El SP
+CREATE OR ALTER PROCEDURE dbo.usp_RecepcionarOC
+    @OrdenCompraId INT,
+    @Recepcion     dbo.tt_RecepcionOC READONLY
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @NumeroOC VARCHAR(20), @BodegaId INT, @Estado VARCHAR(15), @Msg NVARCHAR(200);
+    DECLARE @Cambios TABLE (Accion NVARCHAR(10), BodegaId INT, ProductoId INT,
+                            StockAntes INT, StockDespues INT);
+
+    -- Datos de la OC
+    SELECT @NumeroOC = NumeroOC, @BodegaId = BodegaId, @Estado = Estado
+    FROM dbo.OrdenesCompra
+    WHERE OrdenCompraId = @OrdenCompraId;
+
+    IF @NumeroOC IS NULL
+        THROW 50201, 'La orden de compra no existe.', 1;
+
+    IF @Estado NOT IN ('PENDIENTE', 'PARCIAL')
+    BEGIN
+        SET @Msg = CONCAT('La orden ', @NumeroOC, ' está en estado ', @Estado,
+                          ' y no admite recepciones.');
+        THROW 50202, @Msg, 1;
+    END;
+
+    -- Copia consolidada (el TVP es de solo lectura)
+    DROP TABLE IF EXISTS #Rec;
+    SELECT ProductoId, SUM(Cantidad) AS Cantidad
+    INTO #Rec
+    FROM @Recepcion
+    GROUP BY ProductoId;
+
+    IF NOT EXISTS (SELECT 1 FROM #Rec)
+        THROW 50203, 'Debe indicar al menos una línea a recepcionar.', 1;
+
+    IF EXISTS (SELECT 1 FROM #Rec WHERE Cantidad <= 0)
+        THROW 50204, 'Las cantidades recibidas deben ser mayores a cero.', 1;
+
+    IF EXISTS (SELECT 1
+               FROM #Rec r
+               WHERE NOT EXISTS (SELECT 1 FROM dbo.OrdenesCompraDetalle d
+                                 WHERE d.OrdenCompraId = @OrdenCompraId
+                                   AND d.ProductoId = r.ProductoId))
+        THROW 50205, 'Hay productos que no pertenecen a la orden.', 1;
+
+    IF EXISTS (SELECT 1
+               FROM #Rec r
+               INNER JOIN dbo.OrdenesCompraDetalle d
+                       ON d.OrdenCompraId = @OrdenCompraId AND d.ProductoId = r.ProductoId
+               WHERE r.Cantidad > d.CantidadPedida - d.CantidadRecibida)
+        THROW 50206, 'Se intenta recibir más de lo pendiente en alguna línea.', 1;
+
+    BEGIN TRY
+        BEGIN TRAN;
+
+        -- 1) Movimientos de entrada
+        INSERT INTO dbo.MovimientosInventario
+               (BodegaId, ProductoId, TipoMovimiento, Cantidad, Fecha, Referencia)
+        SELECT @BodegaId, ProductoId, 'ENTRADA', Cantidad, GETDATE(), @NumeroOC
+        FROM #Rec;
+
+        -- 2) Cantidades recibidas en el detalle
+        UPDATE d
+        SET d.CantidadRecibida = d.CantidadRecibida + r.Cantidad
+        FROM dbo.OrdenesCompraDetalle d
+        INNER JOIN #Rec r ON r.ProductoId = d.ProductoId
+        WHERE d.OrdenCompraId = @OrdenCompraId;
+
+        -- 3) Saldos: upsert con MERGE
+        MERGE dbo.StockBodega WITH (HOLDLOCK) AS t
+        USING (SELECT @BodegaId AS BodegaId, ProductoId, Cantidad FROM #Rec) AS r
+              ON t.BodegaId = r.BodegaId AND t.ProductoId = r.ProductoId
+        WHEN MATCHED THEN
+            UPDATE SET t.StockActual = t.StockActual + r.Cantidad
+        WHEN NOT MATCHED BY TARGET THEN
+            INSERT (BodegaId, ProductoId, StockActual, StockReservado)
+            VALUES (r.BodegaId, r.ProductoId, r.Cantidad, 0)
+        OUTPUT $action, inserted.BodegaId, inserted.ProductoId,
+               deleted.StockActual, inserted.StockActual
+        INTO @Cambios (Accion, BodegaId, ProductoId, StockAntes, StockDespues);
+
+        -- 4) Estado de la OC
+        UPDATE dbo.OrdenesCompra
+        SET Estado = CASE WHEN EXISTS (SELECT 1 FROM dbo.OrdenesCompraDetalle d
+                                       WHERE d.OrdenCompraId = @OrdenCompraId
+                                         AND d.CantidadRecibida < d.CantidadPedida)
+                          THEN 'PARCIAL' ELSE 'RECIBIDA' END
+        WHERE OrdenCompraId = @OrdenCompraId;
+
+        COMMIT;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0 ROLLBACK;
+        THROW;
+    END CATCH;
+
+    -- Resultados (solo si todo salió bien)
+    SELECT Accion, BodegaId, ProductoId, StockAntes, StockDespues FROM @Cambios;
+    SELECT OrdenCompraId, NumeroOC, Estado
+    FROM dbo.OrdenesCompra WHERE OrdenCompraId = @OrdenCompraId;
+END;
+GO
+
+-- f.3) Pruebas
+DECLARE @rec dbo.tt_RecepcionOC;
+INSERT INTO @rec (ProductoId, Cantidad) VALUES (1, 20), (3, 60);
+EXEC dbo.usp_RecepcionarOC @OrdenCompraId = 12, @Recepcion = @rec;   -- INSERT (3,1) y UPDATE (3,3); PARCIAL
+GO
+
+DECLARE @rec dbo.tt_RecepcionOC;
+INSERT INTO @rec (ProductoId, Cantidad) VALUES (3, 40);
+EXEC dbo.usp_RecepcionarOC @OrdenCompraId = 12, @Recepcion = @rec;   -- queda RECIBIDA
+GO
+
+SELECT * FROM dbo.vw_CuadraturaStock WHERE BodegaId = 3;
+SELECT * FROM dbo.MovimientosInventario WHERE Referencia = 'OC-012';
+
+g) Enunciado: crea dbo.usp_BuscarMovimientos con los filtros opcionales @ProductoId, @BodegaId, @Tipo, @Desde, @Hasta (fecha menor que), @Referencia (empieza con), más @OrdenarPor, @Direccion, @Pagina y @TamPagina. Solo debe agregar al SQL los filtros que se pasaron, validar con lista blanca el orden y la dirección, y desempatar siempre por MovimientoId.
+
+CREATE OR ALTER PROCEDURE dbo.usp_BuscarMovimientos
+    @ProductoId INT         = NULL,
+    @BodegaId   INT         = NULL,
+    @Tipo       VARCHAR(10) = NULL,
+    @Desde      DATETIME    = NULL,
+    @Hasta      DATETIME    = NULL,   -- exclusivo: Fecha < @Hasta
+    @Referencia VARCHAR(50) = NULL,   -- empieza con
+    @OrdenarPor VARCHAR(20) = 'Fecha',
+    @Direccion  VARCHAR(4)  = 'DESC',
+    @Pagina     INT         = 1,
+    @TamPagina  INT         = 50
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    -- Lista blanca para lo que NO se puede parametrizar
+    IF @OrdenarPor NOT IN ('MovimientoId', 'Fecha', 'BodegaId', 'ProductoId', 'Cantidad', 'Referencia')
+        THROW 50301, 'Columna de ordenamiento no permitida.', 1;
+
+    IF @Direccion NOT IN ('ASC', 'DESC')
+        THROW 50302, 'Dirección de ordenamiento no permitida.', 1;
+
+    IF @Pagina < 1 OR @TamPagina < 1 OR @TamPagina > 1000
+        THROW 50303, 'Parámetros de paginación fuera de rango.', 1;
+
+    DECLARE @sql NVARCHAR(MAX) = N'
+        SELECT MovimientoId, BodegaId, ProductoId, TipoMovimiento, Cantidad, Fecha, Referencia
+        FROM dbo.MovimientosInventario
+        WHERE 1 = 1';
+
+    -- Solo se agregan los filtros que vienen con valor (siempre con parámetros)
+    IF @ProductoId IS NOT NULL SET @sql += N' AND ProductoId = @ProductoId';
+    IF @BodegaId   IS NOT NULL SET @sql += N' AND BodegaId = @BodegaId';
+    IF @Tipo       IS NOT NULL SET @sql += N' AND TipoMovimiento = @Tipo';
+    IF @Desde      IS NOT NULL SET @sql += N' AND Fecha >= @Desde';
+    IF @Hasta      IS NOT NULL SET @sql += N' AND Fecha < @Hasta';
+    IF @Referencia IS NOT NULL SET @sql += N' AND Referencia LIKE @Referencia + ''%''';
+
+    SET @sql += N' ORDER BY ' + QUOTENAME(@OrdenarPor) + N' ' + @Direccion
+             +  CASE WHEN @OrdenarPor = 'MovimientoId' THEN N'' ELSE N', MovimientoId' END
+             +  N' OFFSET (@Pagina - 1) * @TamPagina ROWS FETCH NEXT @TamPagina ROWS ONLY;';
+
+    -- PRINT @sql;   -- descomenta para depurar el SQL generado
+
+    EXEC sys.sp_executesql
+         @sql,
+         N'@ProductoId INT, @BodegaId INT, @Tipo VARCHAR(10), @Desde DATETIME,
+           @Hasta DATETIME, @Referencia VARCHAR(50), @Pagina INT, @TamPagina INT',
+         @ProductoId, @BodegaId, @Tipo, @Desde, @Hasta, @Referencia, @Pagina, @TamPagina;
+END;
+GO
+
+EXEC dbo.usp_BuscarMovimientos @ProductoId = 7, @Tipo = 'SALIDA', @OrdenarPor = 'Cantidad';
+EXEC dbo.usp_BuscarMovimientos @Referencia = 'NV-1', @TamPagina = 4, @Pagina = 3;
+EXEC dbo.usp_BuscarMovimientos @Desde = '2026-11-10', @Hasta = '2026-11-15';
+
+Módulo 6. Triggers
+
+a. Enunciado: simula un traspaso de 10 unidades del producto 1 desde la bodega 1 a la bodega 2, donde la segunda sentencia falla.
+-- Versión 1
+SET XACT_ABORT OFF;
+DECLARE @cero INT = 0;
+
+BEGIN TRAN;
+    UPDATE dbo.StockBodega SET StockActual = StockActual - 10
+    WHERE BodegaId = 1 AND ProductoId = 1;
+
+    UPDATE dbo.StockBodega SET StockActual = StockActual + 10 / @cero   -- falla
+    WHERE BodegaId = 2 AND ProductoId = 1;
+
+    SELECT @@TRANCOUNT AS TransaccionesAbiertas;
+    SELECT BodegaId, StockActual FROM dbo.StockBodega
+    WHERE ProductoId = 1 AND BodegaId IN (1, 2);
+COMMIT;
+
+Ejecútala, anota qué ves, y restaura el stock con el script de la preparación. Luego repítela cambiando solo la primera línea a SET XACT_ABORT ON; y, en un lote aparte, ejecuta SELECT @@TRANCOUNT; y mira el stock.
+
+Chequeo:
+
+Con OFF: aparece el error de división por cero y aun así se ejecutan los SELECT. Hay 1 transacción abierta, el stock queda en 75 y 30, y el COMMIT confirma ese estado: desaparecieron 10 unidades.
+Con ON: el error corta el lote, los SELECT no se ejecutan, @@TRANCOUNT da 0 y el stock sigue en 85 y 30.
+
+Respuesta:
+La ejecución completa está en el enunciado. Lo que debes entender es el mecanismo:
+
+- Con XACT_ABORT OFF (el valor por defecto), la división por cero es un error de sentencia: SQL Server cancela solo ese UPDATE, la transacción sigue abierta y sana, y el lote continúa. Tu COMMIT confirma lo que sí se ejecutó: el descuento al origen, pero no el abono al destino. Quedó un traspaso a medias y el inventario perdió 10 unidades. Y no hay ninguna señal visible salvo un mensaje en rojo que el backend quizás ni vea.
+Con XACT_ABORT ON, ante ese error SQL Server aborta el lote y deshace la transacción completa. Por eso @@TRANCOUNT da 0 y el stock vuelve a 85 y 30.
+- Esa es la razón por la que SET XACT_ABORT ON va en todo SP que escribe datos. Sin él, un error "menor" puede dejar datos inconsistentes sin que nadie lo note.
+- Ojo: XACT_ABORT ON no reemplaza al TRY/CATCH. Garantiza que no quede nada a medias, pero el error igual llega sin control al llamador. Se usan juntos.
+
+b. Enunciado: crea dbo.usp_TraspasoStock(@BodegaOrigen, @BodegaDestino, @ProductoId, @Cantidad, @Referencia, @SimularError BIT = 0).
+
+Validaciones (errores desde 50401): cantidad ≤ 0 (50401), origen igual a destino (50402), alguna bodega inexistente (50403), producto inexistente o inactivo (50404) y referencia vacía (50405).
+
+Dentro de una transacción:
+Descuenta el origen con un UPDATE que revalida el stock disponible en su WHERE. Si no afecta filas, lanza el error 50406.
+Si @SimularError = 1, lanza el error 50499 en este punto, entre el descuento y el abono.
+Suma al destino. Si no existe la fila de stock, la crea con reservado 0.
+Inserta dos movimientos con la misma referencia: SALIDA en el origen y ENTRADA en el destino.
+
+En el CATCH: ROLLBACK si corresponde y relanzar el error.
+Chequeo. Envuelve cada prueba en BEGIN TRAN ... ROLLBACK y mira el stock y el conteo de movimientos antes y después:
+
+Respuesta: 
+CREATE OR ALTER PROCEDURE dbo.usp_TraspasoStock
+    @BodegaOrigen  INT,
+    @BodegaDestino INT,
+    @ProductoId    INT,
+    @Cantidad      INT,
+    @Referencia    VARCHAR(50),
+    @SimularError  BIT = 0
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    -- Validaciones (antes de abrir la transacción)
+    IF @Cantidad IS NULL OR @Cantidad <= 0
+        THROW 50401, 'La cantidad debe ser mayor a cero.', 1;
+
+    IF @BodegaOrigen = @BodegaDestino
+        THROW 50402, 'La bodega de origen y la de destino no pueden ser la misma.', 1;
+
+    IF (SELECT COUNT(*) FROM dbo.Bodegas
+        WHERE BodegaId IN (@BodegaOrigen, @BodegaDestino)) < 2
+        THROW 50403, 'Alguna de las bodegas no existe.', 1;
+
+    IF NOT EXISTS (SELECT 1 FROM dbo.Productos
+                   WHERE ProductoId = @ProductoId AND Activo = 1)
+        THROW 50404, 'El producto no existe o está inactivo.', 1;
+
+    IF NULLIF(LTRIM(RTRIM(@Referencia)), '') IS NULL
+        THROW 50405, 'La referencia es obligatoria.', 1;
+
+    BEGIN TRY
+        BEGIN TRAN;
+
+        -- 1) Descuento en origen (revalida el stock disponible)
+        UPDATE dbo.StockBodega
+        SET StockActual = StockActual - @Cantidad
+        WHERE BodegaId = @BodegaOrigen
+          AND ProductoId = @ProductoId
+          AND StockActual - COALESCE(StockReservado, 0) >= @Cantidad;
+
+        IF @@ROWCOUNT = 0
+            THROW 50406, 'Stock disponible insuficiente en la bodega de origen.', 1;
+
+        -- Punto de falla simulado: entre el descuento y el abono
+        IF @SimularError = 1
+            THROW 50499, 'Error simulado entre el descuento y el abono.', 1;
+
+        -- 2) Abono en destino (upsert manual)
+        UPDATE dbo.StockBodega
+        SET StockActual = StockActual + @Cantidad
+        WHERE BodegaId = @BodegaDestino AND ProductoId = @ProductoId;
+
+        IF @@ROWCOUNT = 0
+            INSERT INTO dbo.StockBodega (BodegaId, ProductoId, StockActual, StockReservado)
+            VALUES (@BodegaDestino, @ProductoId, @Cantidad, 0);
+
+        -- 3) Los dos movimientos
+        INSERT INTO dbo.MovimientosInventario
+               (BodegaId, ProductoId, TipoMovimiento, Cantidad, Fecha, Referencia)
+        VALUES (@BodegaOrigen,  @ProductoId, 'SALIDA',  @Cantidad, GETDATE(), @Referencia),
+               (@BodegaDestino, @ProductoId, 'ENTRADA', @Cantidad, GETDATE(), @Referencia);
+
+        COMMIT;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0 ROLLBACK;
+        THROW;
+    END CATCH;
+END;
+GO
+
+-- Prueba de la falla simulada
+DECLARE @antes INT = (SELECT COUNT(*) FROM dbo.MovimientosInventario);
+BEGIN TRY
+    EXEC dbo.usp_TraspasoStock 1, 2, 1, 10, 'TR-T2', 1;
+END TRY
+BEGIN CATCH
+    SELECT ERROR_NUMBER() AS Nro, ERROR_MESSAGE() AS Mensaje, @@TRANCOUNT AS Tran;
+END CATCH;
+SELECT BodegaId, StockActual FROM dbo.StockBodega WHERE ProductoId = 1 AND BodegaId IN (1, 2);
+SELECT COUNT(*) - @antes AS MovimientosNuevos FROM dbo.MovimientosInventario;   -- 0
+
+- El orden importa: las cuatro escrituras comparten transacción, así que el error simulado después del descuento obliga a deshacerlo. Eso es lo que evita el "stock fantasma" que viste en el ejercicio 1.
+- THROW; sin argumentos relanza el error con su número y mensaje originales. Por eso la API que llame a este SP puede distinguir un 50406 (stock insuficiente) de un 50499.
+- IF @@ROWCOUNT = 0 INSERT ...: lee @@ROWCOUNT justo después del UPDATE. Es el upsert manual. En un sistema con mucha concurrencia podría chocar al insertar (dos sesiones creando la misma fila), y ahí la clave primaria te protege lanzando un error en lugar de crear un duplicado.
+- Por qué IF @@TRANCOUNT > 0 ROLLBACK y no un ROLLBACK a secas: si el error ocurrió antes del BEGIN TRAN (por ejemplo, al abrir la conexión), ROLLBACK sin transacción lanza su propio error y tapa el original.
+
+c. Enunciado:
+c.1) Ejecuta este script y predice cada resultado antes de correrlo:
+SELECT @@TRANCOUNT AS Paso0;
+BEGIN TRAN;  SELECT @@TRANCOUNT AS Paso1;
+BEGIN TRAN;  SELECT @@TRANCOUNT AS Paso2;
+COMMIT;      SELECT @@TRANCOUNT AS Paso3;
+ROLLBACK;    SELECT @@TRANCOUNT AS Paso4;
+
+c.2) Demuestra con datos que el COMMIT interno no confirma nada:
+BEGIN TRAN;
+    UPDATE dbo.StockBodega SET StockActual = StockActual - 1 WHERE BodegaId = 1 AND ProductoId = 1;
+    BEGIN TRAN;
+        UPDATE dbo.StockBodega SET StockActual = StockActual - 1 WHERE BodegaId = 1 AND ProductoId = 1;
+    COMMIT;      -- "confirma" la interna
+ROLLBACK;        -- ¿qué queda?
+SELECT StockActual FROM dbo.StockBodega WHERE BodegaId = 1 AND ProductoId = 1;
+
+c.3) Prueba BEGIN TRAN; BEGIN TRAN; ROLLBACK; SELECT @@TRANCOUNT; COMMIT; y lee el error.
+
+Respuestas:
+-- c.1) Resultado: 0, 1, 2, 1, 0
+-- Cada BEGIN TRAN suma 1; cada COMMIT resta 1; el ROLLBACK lo lleva a 0 de golpe.
+
+-- c.2) Resultado: 85. El COMMIT interno solo restó 1 al contador. El ROLLBACK
+--    externo deshizo las DOS actualizaciones.
+
+-- c.3)
+BEGIN TRAN; BEGIN TRAN;
+ROLLBACK;
+SELECT @@TRANCOUNT AS Contador;   -- 0, no 1
+COMMIT;                           -- Error 3902: no hay transacción que confirmar
+
+c.4) Reescribe usp_TraspasoStock con el patrón "quien abre, cierra".
+
+c.5) Prueba la composición: dos traspasos dentro de una transacción externa, donde el segundo falla.
+
+BEGIN TRY
+    BEGIN TRAN;
+        EXEC dbo.usp_TraspasoStock 1, 2, 1, 10, 'TR-A', 0;
+        EXEC dbo.usp_TraspasoStock 1, 2, 1, 10, 'TR-B', 1;   -- falla
+    COMMIT;
+END TRY
+BEGIN CATCH
+    IF @@TRANCOUNT > 0 ROLLBACK;
+    SELECT ERROR_NUMBER() AS Nro, ERROR_MESSAGE() AS Mensaje;
+END CATCH;
+
+CREATE OR ALTER PROCEDURE dbo.usp_TraspasoStock
+    @BodegaOrigen  INT,
+    @BodegaDestino INT,
+    @ProductoId    INT,
+    @Cantidad      INT,
+    @Referencia    VARCHAR(50),
+    @SimularError  BIT = 0
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    -- (validaciones 50401 a 50405: iguales que antes)
+
+    DECLARE @EsDuenia BIT = 0;      -- ¿esta ejecución abrió la transacción?
+
+    BEGIN TRY
+        IF @@TRANCOUNT = 0
+        BEGIN
+            BEGIN TRAN;
+            SET @EsDuenia = 1;
+        END;
+
+        -- (descuento, error simulado, abono y movimientos: iguales que antes)
+
+        IF @EsDuenia = 1 COMMIT;    -- solo el dueño confirma
+    END TRY
+    BEGIN CATCH
+        IF @EsDuenia = 1 AND @@TRANCOUNT > 0 ROLLBACK;   -- solo el dueño deshace
+        THROW;                      -- siempre relanza
+    END CATCH;
+END;
+GO
+- Si lo llaman sin transacción, @@TRANCOUNT = 0: el SP abre su transacción, y la confirma o la deshace él mismo. Se comporta igual que en el ejercicio 2.
+- Si lo llaman dentro de una transacción, el SP no abre ni cierra nada: participa en la del llamador. Si falla, solo relanza el error, y es el dueño (el CATCH externo) quien decide deshacer. Así puedes componer operaciones: dos traspasos en una sola unidad atómica, como en el punto (e).
+- ¿Por qué no hacer ROLLBACK dentro del SP anidado? Porque deshace todo lo que el llamador había hecho antes de llamarte, incluso cosas que no tienen que ver contigo, y lo deja con un contador en 0 sin saberlo (y con el error 3902 cuando intente confirmar).
+- Detalle de XACT_ABORT ON: cuando el SP falla estando anidado, la transacción queda condenada (XACT_STATE() = -1). El llamador ya no podría confirmarla aunque quisiera, solo hacer ROLLBACK. Es el comportamiento seguro que buscamos. Si necesitas "deshacer solo mi parte y seguir", se usan savepoints (SAVE TRAN) y no XACT_ABORT ON, pero esa es la excepción.
+- (e) el error 50499 del segundo traspaso cae en el CATCH externo, que hace ROLLBACK. Ese rollback deshace ambos traspasos: ese es el "todo o nada" aplicado a una operación compuesta.
+
+
+d) Esta es la pregunta más probable de la entrevista: "¿cómo evitas que dos usuarios descuenten el mismo stock a la vez?". Aquí lo vas a ver ocurrir.
+d.1) Pon en las ventanas A y B este mismo script, y ejecútalo en A y, dentro de los siguientes 10 segundos, en B.
+BEGIN TRAN;
+    DECLARE @StockActual INT;
+
+    SELECT @StockActual = StockActual
+    FROM dbo.StockBodega
+    WHERE BodegaId = 1 AND ProductoId = 3;
+
+    IF @StockActual >= 150
+    BEGIN
+        WAITFOR DELAY '00:00:10';
+        UPDATE dbo.StockBodega SET StockActual = StockActual - 150
+        WHERE BodegaId = 1 AND ProductoId = 3;
+        PRINT 'Salida registrada';
+    END
+    ELSE
+        PRINT 'Stock insuficiente';
+COMMIT;
+
+SELECT StockActual FROM dbo.StockBodega WHERE BodegaId = 1 AND ProductoId = 3;
+
+Respuesta d.1: Por qué sale -100.
+
+- A y B leen StockActual = 200 al mismo tiempo. En READ COMMITTED, el candado de lectura se suelta apenas se lee la fila, así que ninguna bloquea a la otra.
+- Las dos pasan el IF (200 ≥ 150) y esperan 10 segundos.
+- A ejecuta su UPDATE (200 → 50) y hace COMMIT. B, que ya "decidió" con el dato viejo, ejecuta el suyo sobre el valor nuevo: 50 − 150 = -100.
+
+
+d.2) Restaura el stock (200) y corrige el script de dos formas: (1) con un UPDATE condicional que revalida el stock en su WHERE y mira @@ROWCOUNT, y (2) con UPDLOCK, HOLDLOCK en el SELECT. Pruébalas con las dos ventanas.
+
+BEGIN TRAN;
+    WAITFOR DELAY '00:00:10';
+
+    UPDATE dbo.StockBodega
+    SET StockActual = StockActual - 150
+    WHERE BodegaId = 1 AND ProductoId = 3
+      AND StockActual >= 150;              -- el chequeo vive DENTRO del UPDATE
+
+    IF @@ROWCOUNT = 1 PRINT 'Salida registrada';
+    ELSE              PRINT 'Stock insuficiente';
+COMMIT;
+
+SELECT StockActual FROM dbo.StockBodega WHERE BodegaId = 1 AND ProductoId = 3;   -- 50
+
+Respuesta: Corrección 1: un UPDATE condicional (la preferida)
+BEGIN TRAN;
+    WAITFOR DELAY '00:00:10';
+
+    UPDATE dbo.StockBodega
+    SET StockActual = StockActual - 150
+    WHERE BodegaId = 1 AND ProductoId = 3
+      AND StockActual >= 150;              -- el chequeo vive DENTRO del UPDATE
+
+    IF @@ROWCOUNT = 1 PRINT 'Salida registrada';
+    ELSE              PRINT 'Stock insuficiente';
+COMMIT;
+
+SELECT StockActual FROM dbo.StockBodega WHERE BodegaId = 1 AND ProductoId = 3;   -- 50
+
+- El UPDATE es una sola operación atómica: toma el candado, evalúa el WHERE sobre el dato actual y escribe. Si dos sesiones lo ejecutan a la vez, la segunda espera a que la primera termine y entonces reevalúa el WHERE con el valor ya descontado (50), no cumple, y afecta 0 filas. Es la técnica que ya usa tu usp_RegistrarSalida del Módulo 4.
+
+Respuesta: Corrección 2: bloquear al leer (UPDLOCK, HOLDLOCK)
+
+BEGIN TRAN;
+    DECLARE @StockActual INT;
+
+    SELECT @StockActual = StockActual
+    FROM dbo.StockBodega WITH (UPDLOCK, HOLDLOCK)    -- la segunda sesión espera AQUÍ
+    WHERE BodegaId = 1 AND ProductoId = 3;
+
+    IF @StockActual >= 150
+    BEGIN
+        WAITFOR DELAY '00:00:10';
+        UPDATE dbo.StockBodega SET StockActual = StockActual - 150
+        WHERE BodegaId = 1 AND ProductoId = 3;
+        PRINT 'Salida registrada';
+    END
+    ELSE
+        PRINT 'Stock insuficiente';
+COMMIT;
+
+- B se queda esperando en el SELECT hasta que A confirme. Entonces lee 50, no pasa el IF, y no descuenta nada.
+- ¿Cuál usar? El UPDATE condicional es más corto y retiene los candados menos tiempo. Los hints se usan cuando necesitas leer varias cosas y decidir con lógica compleja antes de escribir.
+- Por qué UPDLOCK y no solo HOLDLOCK: con solo HOLDLOCK, A y B toman ambas un candado compartido y lo mantienen. Cuando las dos intentan escribir, cada una espera que la otra suelte su candado compartido: un deadlock. UPDLOCK hace que la segunda sesión espere desde la lectura, antes de que haya nada que pelear.
+- En la entrevista: "¿Cómo evitas que dos usuarios descuenten el mismo stock a la vez?". Respuesta: "no confío en un IF previo. Hago el descuento en un UPDATE que revalida el stock en su propio WHERE y reviso @@ROWCOUNT; si necesito leer y decidir, uso UPDLOCK, HOLDLOCK dentro de la transacción".
+
+d.3) Explica por qué el IF del enunciado (a) no protege.
+Respuesta: El IF no protege porque la decisión se tomó con un dato que dejó de ser verdad antes de usarlo. Es el patrón check-then-act: entre el chequeo y la escritura hay una ventana en la que otro puede cambiar el dato.
+
+e) Enunciado:
+e.1) Provocar el bloqueo. En A: BEGIN TRAN; UPDATE dbo.StockBodega SET StockActual = StockActual - 10 WHERE BodegaId = 1 AND ProductoId = 3; y no confirmes. En B: SELECT StockActual FROM dbo.StockBodega WHERE BodegaId = 1 AND ProductoId = 3; (se queda esperando).
+e.2) Diagnosticarlo desde A (A puede consultar aunque tenga la transacción abierta):
+
+SELECT r.session_id, r.blocking_session_id, r.wait_type,
+       r.wait_time / 1000.0 AS SegundosEsperando, t.text AS Consulta
+FROM sys.dm_exec_requests r
+CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t
+WHERE r.blocking_session_id <> 0;
+
+Luego ejecuta DBCC INPUTBUFFER(<id del bloqueador>); y EXEC sp_who2;.
+
+Respuesta e.1, e.2: a y b. El bloqueo. A mantiene un candado exclusivo (X) sobre la fila porque su transacción sigue abierta. B pide un candado compartido (S) para leerla, y se queda esperando: wait_type = LCK_M_S. La consulta del enunciado te muestra quién espera, a quién espera y cuánto lleva. DBCC INPUTBUFFER sobre el blocking_session_id te dice qué sentencia ejecutó el bloqueador, y en producción suele delatar una transacción olvidada o una operación lenta.
+
+
+e.3) Lectura sucia. Cancela la consulta de B y ejecútala con WITH (NOLOCK). Luego haz ROLLBACK en A y vuelve a consultar en B.
+
+Respuesta e.3) NOLOCK y la lectura sucia.
+SELECT StockActual FROM dbo.StockBodega WITH (NOLOCK)
+WHERE BodegaId = 1 AND ProductoId = 3;     -- 190: un dato que nunca fue confirmado
+
+- B no espera, pero lee 190, un valor que A todavía no confirmó y que luego deshizo. Ahora imagina un reporte de inventario con NOLOCK que se ejecuta mientras se procesan documentos: muestra saldos que nunca existieron, y al reejecutarlo minutos después los números cambian sin explicación. Es exactamente la causa de muchos "este reporte no cuadra".
+- Además, con NOLOCK se pueden leer filas duplicadas o saltarse filas mientras SQL Server reorganiza páginas por otras escrituras. Por eso es una trampa aun para reportes "aproximados".
+- Existe un uso defendible: estimaciones muy rápidas donde la exactitud no importa. En un ERP donde la oferta pide "cuadratura exacta", la respuesta correcta es no usarlo.
+
+e.4) RCSI. Cierra la transacción de A y ejecuta (desde A):
+
+USE master;
+ALTER DATABASE MiniERP SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE;
+USE MiniERP;
+
+Repite (e.1) y la consulta normal de e.2 (sin NOLOCK). Para volver al estado original, el mismo comando con OFF.
+
+Respuesta e.4:
+- Con READ_COMMITTED_SNAPSHOT ON, cuando A tiene la fila modificada y sin confirmar, SQL Server conserva la versión anterior confirmada (en tempdb). B lee esa versión (200): no espera y no ve nada sucio.
+- Costo: usa tempdb para guardar las versiones, y el código que dependía de que las lecturas esperaran a las escrituras puede comportarse distinto. Es una decisión de la base de datos completa, que se coordina con el equipo.
+- Es la respuesta correcta a "mis reportes se quedan esperando por los procesos de escritura, ¿pongo NOLOCK?": no, activa RCSI o revisa por qué las transacciones duran tanto.
+- Para volver atrás: ALTER DATABASE MiniERP SET READ_COMMITTED_SNAPSHOT OFF WITH ROLLBACK IMMEDIATE; (desde master). 
+
+f) Enunciado:
+f.1) Pon en A y B estos scripts (el orden de los UPDATE es opuesto) y ejecuta A y enseguida B:
+
+-- Sesión A
+BEGIN TRAN;
+    UPDATE dbo.StockBodega SET StockActual = StockActual - 5 WHERE BodegaId = 1 AND ProductoId = 1;
+    WAITFOR DELAY '00:00:10';
+    UPDATE dbo.StockBodega SET StockActual = StockActual + 5 WHERE BodegaId = 2 AND ProductoId = 1;
+COMMIT;
+
+-- Sesión B
+BEGIN TRAN;
+    UPDATE dbo.StockBodega SET StockActual = StockActual - 5 WHERE BodegaId = 2 AND ProductoId = 1;
+    WAITFOR DELAY '00:00:10';
+    UPDATE dbo.StockBodega SET StockActual = StockActual + 5 WHERE BodegaId = 1 AND ProductoId = 1;
+COMMIT;
+
+Es el traspaso de A→B y el de B→A al mismo tiempo. Lee el mensaje de error y revisa el stock. Luego restaura.
+
+Respuesta f.1) Qué pasa.
+- A toma el candado de la fila (1,1). B toma el de la (2,1).
+- A pide la fila (2,1), que tiene B, y espera. B pide la (1,1), que tiene A, y espera.
+- Ninguna puede avanzar. SQL Server lo detecta en pocos segundos, elige una víctima (normalmente la transacción más barata de deshacer, si hay empate es arbitrario), la cancela con el error 1205 y deshace todo lo que había hecho. La otra continúa.
+
+f.2) Corrígelo haciendo que ambas sesiones actualicen en el mismo orden (siempre primero la bodega con menor id) y verifica que ya no hay deadlock.
+
+-- Sesión A (traspasa 1 → 2): toca primero la bodega 1, luego la 2
+-- Sesión B (traspasa 2 → 1): AHORA también toca primero la bodega 1, luego la 2
+BEGIN TRAN;
+    UPDATE dbo.StockBodega SET StockActual = StockActual + 5  -- B suma a la bodega 1 primero
+    WHERE BodegaId = 1 AND ProductoId = 1;
+    WAITFOR DELAY '00:00:10';
+    UPDATE dbo.StockBodega SET StockActual = StockActual - 5  -- y después resta de la bodega 2
+    WHERE BodegaId = 2 AND ProductoId = 1;
+COMMIT;
+
+- Lo que importa no es la dirección del traspaso, sino el orden en que se toman los candados. Si todos piden primero la bodega de menor id y luego la de mayor, B espera a que A termine en vez de entrar en un ciclo.
+
+- Aplicado dentro del SP, una forma de forzar ese orden es bloquear ambas filas con una sola lectura antes de escribir:
+
+SELECT 1
+FROM dbo.StockBodega WITH (UPDLOCK, HOLDLOCK)
+WHERE ProductoId = @ProductoId
+  AND BodegaId IN (@BodegaOrigen, @BodegaDestino);
+
+Con la clave primaria (BodegaId, ProductoId), el motor recorre las claves en orden ascendente, así que dos traspasos opuestos piden los candados en la misma secuencia. Por eso añadimos la PK en la preparación.
+
+f.3) Escribe un envoltorio en T-SQL que llame a usp_TraspasoStock con hasta 3 reintentos si el error es 1205.
+
+DECLARE @intento INT = 0, @max INT = 3, @ok BIT = 0;
+
+WHILE @ok = 0 AND @intento < @max
+BEGIN
+    SET @intento += 1;
+    BEGIN TRY
+        EXEC dbo.usp_TraspasoStock @BodegaOrigen = 1, @BodegaDestino = 2,
+                                   @ProductoId = 1, @Cantidad = 5,
+                                   @Referencia = 'TR-RETRY', @SimularError = 0;
+        SET @ok = 1;
+    END TRY
+    BEGIN CATCH
+        IF ERROR_NUMBER() = 1205 AND @intento < @max
+            WAITFOR DELAY '00:00:01';     -- espera un momento y reintenta
+        ELSE
+            THROW;                        -- otro error, o se acabaron los intentos
+    END CATCH;
+END;
+
+- El 1205 es transitorio por diseño: la transacción víctima ya se deshizo entera, así que repetirla desde cero es seguro.
+- Condición para reintentar: el reintento debe envolver la transacción completa. Si el SP estaba dentro de una transacción externa, esa externa también murió, y hay que reintentar desde su inicio, no solo la llamada interna.
+- En .NET se hace igual: capturas SqlException y revisas ex.Number == 1205.
+- Los deadlocks también se previenen con transacciones cortas, accediendo a las tablas en el mismo orden en todos los SPs, y con buenos índices (un escaneo bloquea más filas de las necesarias).
+
+g) En el Módulo 4 te dejé marcada una debilidad de usp_RecepcionarOC: las validaciones leen el estado antes de abrir la transacción y sin candado. Ahora la vas a explotar y a corregir.
+
+g.1) Crea una OC nueva para la bodega 1 con 50 unidades del producto 8 (usa usp_CrearOrdenCompra y anota el id).
+g.2) Agrega a tu usp_RecepcionarOC un parámetro @EsperaSegundos INT = 0 (solo para pruebas) y una pausa WAITFOR DELAY después de las validaciones y antes de BEGIN TRAN.
+
+-- Parámetro nuevo:  @EsperaSegundos INT = 0
+-- Entre las validaciones y el BEGIN TRAN:
+IF @EsperaSegundos > 0
+BEGIN
+    DECLARE @hhmmss CHAR(8) = CONVERT(CHAR(8), DATEADD(SECOND, @EsperaSegundos, 0), 108);
+    WAITFOR DELAY @hhmmss;
+END;
+
+- CONVERT(..., 108) formatea la hora como hh:mi:ss, el formato que exige WAITFOR DELAY cuando le pasas una variable. Con dos sesiones, ambas leen la OC como PENDIENTE con 50 por recibir, ambas pasan, y ambas escriben: 100 recibidas para un pedido de 50.
+
+g.3) En A y B recepciona las 50 unidades de esa OC con @EsperaSegundos = 10, ejecutando B pocos segundos después de A.
+
+CREATE OR ALTER PROCEDURE dbo.usp_RecepcionarOC
+    @OrdenCompraId  INT,
+    @Recepcion      dbo.tt_RecepcionOC READONLY,
+    @EsperaSegundos INT = 0                      -- solo para pruebas
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @NumeroOC VARCHAR(20), @BodegaId INT, @Estado VARCHAR(15), @Msg NVARCHAR(200);
+    DECLARE @Cambios TABLE (Accion NVARCHAR(10), BodegaId INT, ProductoId INT,
+                            StockAntes INT, StockDespues INT);
+
+    BEGIN TRY
+        BEGIN TRAN;                              -- 1) la transacción se abre PRIMERO
+
+        SELECT @NumeroOC = NumeroOC, @BodegaId = BodegaId, @Estado = Estado
+        FROM dbo.OrdenesCompra WITH (UPDLOCK, HOLDLOCK)   -- 2) lectura CON candado
+        WHERE OrdenCompraId = @OrdenCompraId;
+
+        -- 3) Todas las validaciones del Módulo 4 (50201 a 50206), sin cambios,
+        --    ahora ejecutadas DENTRO de la transacción y con la OC bloqueada.
+        --    (incluye la copia a #Rec)
+
+        IF @EsperaSegundos > 0
+        BEGIN
+            DECLARE @hhmmss CHAR(8) = CONVERT(CHAR(8), DATEADD(SECOND, @EsperaSegundos, 0), 108);
+            WAITFOR DELAY @hhmmss;
+        END;
+
+        -- 4) Las escrituras del Módulo 4 (movimientos, detalle, MERGE, estado de la OC)
+
+        COMMIT;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0 ROLLBACK;
+        THROW;
+    END CATCH;
+
+    -- Resultados finales: igual que antes
+END;
+GO
+
+g.4) Corrige el SP para que no ocurra. Restaura la OC (o crea otra) y repite la prueba.
+
+CREATE OR ALTER PROCEDURE dbo.usp_RecepcionarOC
+    @OrdenCompraId  INT,
+    @Recepcion      dbo.tt_RecepcionOC READONLY,
+    @EsperaSegundos INT = 0                      -- solo para pruebas
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @NumeroOC VARCHAR(20), @BodegaId INT, @Estado VARCHAR(15), @Msg NVARCHAR(200);
+    DECLARE @Cambios TABLE (Accion NVARCHAR(10), BodegaId INT, ProductoId INT,
+                            StockAntes INT, StockDespues INT);
+
+    BEGIN TRY
+        BEGIN TRAN;                              -- 1) la transacción se abre PRIMERO
+
+        SELECT @NumeroOC = NumeroOC, @BodegaId = BodegaId, @Estado = Estado
+        FROM dbo.OrdenesCompra WITH (UPDLOCK, HOLDLOCK)   -- 2) lectura CON candado
+        WHERE OrdenCompraId = @OrdenCompraId;
+
+        -- 3) Todas las validaciones del Módulo 4 (50201 a 50206), sin cambios,
+        --    ahora ejecutadas DENTRO de la transacción y con la OC bloqueada.
+        --    (incluye la copia a #Rec)
+
+        IF @EsperaSegundos > 0
+        BEGIN
+            DECLARE @hhmmss CHAR(8) = CONVERT(CHAR(8), DATEADD(SECOND, @EsperaSegundos, 0), 108);
+            WAITFOR DELAY @hhmmss;
+        END;
+
+        -- 4) Las escrituras del Módulo 4 (movimientos, detalle, MERGE, estado de la OC)
+
+        COMMIT;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0 ROLLBACK;
+        THROW;
+    END CATCH;
+
+    -- Resultados finales: igual que antes
+END;
+GO
+
+- Qué cambia: antes, "leer el estado" y "escribir" eran dos momentos separados. Ahora son uno solo, protegido: quien llega segundo se queda esperando en el SELECT ... WITH (UPDLOCK, HOLDLOCK) hasta que el primero confirme.
+- Qué ve la segunda sesión al despertar: la OC ya está RECIBIDA, así que la validación del 50202 la rechaza. Todas las validaciones se ejecutan después de obtener el candado, que es lo importante: un chequeo hecho antes del candado no sirve.
+- Un THROW dentro de un TRY salta al CATCH, que hace ROLLBACK y relanza. Por eso mover las validaciones adentro es seguro: no quedan candados colgados.
+- Costo: serializas las recepciones de la misma OC, no las de OCs distintas. Es el trade-off correcto: lo que queremos evitar es justo la doble recepción.
